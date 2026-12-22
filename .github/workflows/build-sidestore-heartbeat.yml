@@ -1,0 +1,166 @@
+name: Build SideStore Heartbeat (iOS 16 fix)
+
+# SideStore resmi (commit persis nightly 0.7.0-20261027) + SATU patch:
+# lockdown heartbeat dari iosxqpa/SideStore branch heartbeat.
+# Hack non-Mac fork itu (kxbuild, buang widget/model, dll) TIDAK dipakai:
+# di sini build pakai Xcode asli, jadi IPA-nya utuh seperti resmi.
+# Kedua commit di-pin; patch diverifikasi hash-nya sebelum di-apply.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-sidestore-heartbeat.yml'
+
+concurrency:
+  group: build-sidestore-heartbeat-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  # SideStore/SideStore, base nightly 0.7.0-20261027.1507+cd260851
+  UPSTREAM_SHA: cd260851ae99bf1fc946b123db24e89c8cd21dc6
+  # iosxqpa/SideStore branch heartbeat (sumber patch)
+  FORK_SHA: af44a08c908c37a3a8ac19b33075c079c905f063
+  PATCH_FILE: patches/minimuxer/0001-idevice-keep-a-lockdown-heartbeat-session-on-iOS-16-.patch
+  # git blob hash patch di atas; build berhenti kalau isinya beda
+  PATCH_BLOB_SHA: aa683b544bffa0bc930a7ca75c6bc8e86faf72db
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repo ini (buat Release + build-log)
+        uses: actions/checkout@v4
+
+      - name: Checkout SideStore resmi (commit nightly, + submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: SideStore/SideStore
+          ref: ${{ env.UPSTREAM_SHA }}
+          submodules: recursive
+          path: src
+
+      - name: Checkout fork heartbeat (cuma buat ambil patch)
+        uses: actions/checkout@v4
+        with:
+          repository: iosxqpa/SideStore
+          ref: ${{ env.FORK_SHA }}
+          path: fork
+
+      - name: Verifikasi + apply patch heartbeat ke minimuxer
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/fork/$PATCH_FILE"
+          ACTUAL=$(git hash-object "$PATCH")
+          echo "Patch blob: $ACTUAL"
+          if [ "$ACTUAL" != "$PATCH_BLOB_SHA" ]; then
+            echo "::error::Isi patch beda dari yang diaudit, berhenti."
+            exit 1
+          fi
+          cd src/Dependencies/minimuxer
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+          grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
+          echo "Patch heartbeat ter-apply."
+
+      - name: Pilih Xcode 27.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+
+      - name: Install ldid + xcbeautify (sama kayak CI resmi)
+        run: brew install ldid xcbeautify
+
+      - name: Cache Swift Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-sidestore-${{ env.UPSTREAM_SHA }}
+          restore-keys: spm-sidestore-
+
+      - name: Build + fakesign + IPA (cara resmi)
+        run: |
+          set -o pipefail
+          cd src
+          NSUnbufferedIO=YES make -B build fakesign ipa \
+            MARKETING_VERSION=0.7.0-heartbeat \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh SideStore.ipa
+
+      # Kalau build gagal: tulis baris error ke branch build-log
+      # supaya Lotus bisa baca sendiri lewat konektor GitHub.
+      - name: Publish error log ke branch build-log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "# Build gagal: ${{ github.sha }}"
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo '## Baris error'
+            grep -E "error:" build.log 2>/dev/null | head -100 || true
+            echo
+            echo '## 200 baris terakhir log'
+            tail -200 build.log 2>/dev/null || true
+          } > BUILD-ERRORS.md
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan build-log-tmp
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          git add BUILD-ERRORS.md
+          git commit -m "Build errors ${{ github.sha }}"
+          git push -f origin HEAD:build-log
+
+      - name: Verifikasi IPA (bundle ID + heartbeat ada di binary)
+        run: |
+          set -euo pipefail
+          cp src/SideStore.ipa SideStore-heartbeat.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          z = zipfile.ZipFile("SideStore-heartbeat.ipa")
+          names = z.namelist()
+          info = plistlib.loads(z.read("Payload/SideStore.app/Info.plist"))
+          print("Bundle ID :", info.get("CFBundleIdentifier"))
+          print("Versi     :", info.get("CFBundleShortVersionString"))
+          assert info.get("CFBundleIdentifier") == "com.SideStore.SideStore"
+          assert any("PlugIns/" in n and n.endswith(".appex/Info.plist") for n in names), "widget hilang"
+          print("Widget    : ada")
+          PY
+          strings src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore \
+            | grep -F "lockdown heartbeat established"
+          ls -lh SideStore-heartbeat.ipa
+          shasum -a 256 SideStore-heartbeat.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-heartbeat-ipa
+          path: SideStore-heartbeat.ipa
+
+      - name: Publish IPA ke Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<EOF
+          SideStore 0.7.0-heartbeat: build resmi commit \`$UPSTREAM_SHA\`
+          (nightly 0.7.0-20261027) + patch lockdown heartbeat buat iOS 16
+          dari iosxqpa/SideStore commit \`$FORK_SHA\`
+          (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
+
+          Install: iLoader -> Import IPA -> SideStore-heartbeat.ipa
+          (menimpa SideStore lama, data tetap). Backend tetap \`idevice\`.
+          JANGAN update SideStore dari dalam app (balik ke build resmi
+          tanpa heartbeat). Clash Mi Loopback nyala + Use Local VPN ON
+          waktu refresh.
+
+          Lisensi AGPL-3.0; source = kedua commit di atas + workflow ini.
+          EOF
+          gh release create heartbeat-latest SideStore-heartbeat.ipa \
+            --title "SideStore Heartbeat (iOS 16 fix)" \
+            --notes-file release-notes.md \
+            || gh release upload heartbeat-latest SideStore-heartbeat.ipa --clobber
