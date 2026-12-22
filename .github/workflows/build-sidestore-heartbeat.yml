@@ -1,9 +1,12 @@
 name: Build SideStore Heartbeat (iOS 16 fix)
 
-# SideStore resmi (commit persis nightly 0.7.0-20261027) + SATU patch:
-# lockdown heartbeat dari iosxqpa/SideStore branch heartbeat.
-# Hack non-Mac fork itu (kxbuild, buang widget/model, dll) TIDAK dipakai:
-# di sini build pakai Xcode asli, jadi IPA-nya utuh seperti resmi.
+# ALTERNATIF runner macos-26 (runner xcode-27 lagi langka/antre gagal).
+# Base = commit induk persis sebelum "Update SDK to 27.2 and runner to
+# xcode-27" (cd260851). Di commit induk ini CI resmi SideStore sendiri
+# jalan di macos-26 + Xcode 26.4, dan submodule minimuxer-nya sama persis
+# dengan nightly 0.7.0-20261027, jadi patch heartbeat yang sama ter-apply
+# apa adanya. Makefile/project/Build.xcconfig juga identik dengan cd260851.
+# Hack non-Mac fork itu (kxbuild, buang widget/model, dll) TIDAK dipakai.
 # Kedua commit di-pin; patch diverifikasi hash-nya sebelum di-apply.
 
 on:
@@ -21,8 +24,9 @@ permissions:
   contents: write
 
 env:
-  # SideStore/SideStore, base nightly 0.7.0-20261027.1507+cd260851
-  UPSTREAM_SHA: cd260851ae99bf1fc946b123db24e89c8cd21dc6
+  # SideStore/SideStore, induk cd260851 (nightly 0.7.0-20261027):
+  # commit terakhir yang CI resminya di macos-26 + Xcode 26.4
+  UPSTREAM_SHA: d97ec133719d79916675bdaf722b82a8d091d545
   # iosxqpa/SideStore branch heartbeat (sumber patch)
   FORK_SHA: af44a08c908c37a3a8ac19b33075c079c905f063
   PATCH_FILE: patches/minimuxer/0001-idevice-keep-a-lockdown-heartbeat-session-on-iOS-16-.patch
@@ -31,13 +35,13 @@ env:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Checkout repo ini (buat Release + build-log)
         uses: actions/checkout@v4
 
-      - name: Checkout SideStore resmi (commit nightly, + submodule)
+      - name: Checkout SideStore resmi (commit induk nightly, + submodule)
         uses: actions/checkout@v4
         with:
           repository: SideStore/SideStore
@@ -68,10 +72,15 @@ jobs:
           grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
           echo "Patch heartbeat ter-apply."
 
-      - name: Pilih Xcode 27.2
+      - name: Pilih Xcode 26.x terbaru di runner
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
+          set -euo pipefail
+          ls -d /Applications/Xcode_26*.app
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app | grep -E 'Xcode_26(\.[0-9]+)+\.app$' | sort -V | tail -1)
+          echo "Pakai: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
 
       - name: Install ldid + xcbeautify (sama kayak CI resmi)
         run: brew install ldid xcbeautify
@@ -148,7 +157,8 @@ jobs:
         run: |
           cat > release-notes.md <<EOF
           SideStore 0.7.0-heartbeat: build resmi commit \`$UPSTREAM_SHA\`
-          (nightly 0.7.0-20261027) + patch lockdown heartbeat buat iOS 16
+          (induk nightly 0.7.0-20261027, sebelum SDK 27.2; di-build di
+          runner macos-26 + Xcode 26.x) + patch lockdown heartbeat iOS 16
           dari iosxqpa/SideStore commit \`$FORK_SHA\`
           (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
 
