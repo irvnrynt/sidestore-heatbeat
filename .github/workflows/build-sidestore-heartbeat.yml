@@ -1,13 +1,15 @@
 name: Build SideStore Heartbeat (iOS 16 fix)
 
-# ALTERNATIF runner macos-26 (runner xcode-27 lagi langka/antre gagal).
-# Base = commit induk persis sebelum "Update SDK to 27.2 and runner to
-# xcode-27" (cd260851). Di commit induk ini CI resmi SideStore sendiri
-# jalan di macos-26 + Xcode 26.4, dan submodule minimuxer-nya sama persis
-# dengan nightly 0.7.0-20261027, jadi patch heartbeat yang sama ter-apply
-# apa adanya. Makefile/project/Build.xcconfig juga identik dengan cd260851.
-# Hack non-Mac fork itu (kxbuild, buang widget/model, dll) TIDAK dipakai.
-# Kedua commit di-pin; patch diverifikasi hash-nya sebelum di-apply.
+# Runner macos-15 (xcode-27 & macos-26 antre gagal dapat mesin).
+# Image macos-15 punya Xcode 26.3 terpasang (default-nya 16.4, jadi
+# dipilih eksplisit di bawah). Base = commit induk persis sebelum
+# "Update SDK to 27.2 and runner to xcode-27" (cd260851); submodule
+# minimuxer-nya sama persis dengan nightly 0.7.0-20261027, jadi patch
+# heartbeat yang sama ter-apply apa adanya. Hack non-Mac fork itu
+# (kxbuild, buang widget/model, dll) TIDAK dipakai. Kedua commit
+# di-pin; patch diverifikasi hash-nya sebelum di-apply.
+# Catatan: macos-15 & macos-26 sama-sama pool arm64 yang lagi langka,
+# jadi ini nambah peluang, bukan jaminan langsung dapat mesin.
 
 on:
   workflow_dispatch:
@@ -25,7 +27,6 @@ permissions:
 
 env:
   # SideStore/SideStore, induk cd260851 (nightly 0.7.0-20261027):
-  # commit terakhir yang CI resminya di macos-26 + Xcode 26.4
   UPSTREAM_SHA: d97ec133719d79916675bdaf722b82a8d091d545
   # iosxqpa/SideStore branch heartbeat (sumber patch)
   FORK_SHA: af44a08c908c37a3a8ac19b33075c079c905f063
@@ -35,8 +36,8 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 90
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: Checkout repo ini (buat Release + build-log)
         uses: actions/checkout@v4
@@ -55,6 +56,7 @@ jobs:
           repository: iosxqpa/SideStore
           ref: ${{ env.FORK_SHA }}
           path: fork
+          sparse-checkout: patches
 
       - name: Verifikasi + apply patch heartbeat ke minimuxer
         run: |
@@ -72,18 +74,25 @@ jobs:
           grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
           echo "Patch heartbeat ter-apply."
 
-      - name: Pilih Xcode 26.x terbaru di runner
+      - name: Pilih Xcode 26.3 (terbaru di image macos-15)
         run: |
           set -euo pipefail
-          ls -d /Applications/Xcode_26*.app
-          XCODE_APP=$(ls -d /Applications/Xcode_26*.app | grep -E 'Xcode_26(\.[0-9]+)+\.app$' | sort -V | tail -1)
+          if [ -d /Applications/Xcode_26.3.app ]; then
+            XCODE_APP=/Applications/Xcode_26.3.app
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app | grep -E 'Xcode_26(\.[0-9]+)+\.app$' | sort -V | tail -1)
+          fi
           echo "Pakai: $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphoneos || true
 
-      - name: Install ldid + xcbeautify (sama kayak CI resmi)
-        run: brew install ldid xcbeautify
+      - name: Install ldid + xcbeautify kalau belum ada
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          command -v ldid >/dev/null || brew install ldid
+          command -v xcbeautify >/dev/null || brew install xcbeautify
 
       - name: Cache Swift Packages
         uses: actions/cache@v4
@@ -158,7 +167,7 @@ jobs:
           cat > release-notes.md <<EOF
           SideStore 0.7.0-heartbeat: build resmi commit \`$UPSTREAM_SHA\`
           (induk nightly 0.7.0-20261027, sebelum SDK 27.2; di-build di
-          runner macos-26 + Xcode 26.x) + patch lockdown heartbeat iOS 16
+          runner macos-15 + Xcode 26.3) + patch lockdown heartbeat iOS 16
           dari iosxqpa/SideStore commit \`$FORK_SHA\`
           (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
 
