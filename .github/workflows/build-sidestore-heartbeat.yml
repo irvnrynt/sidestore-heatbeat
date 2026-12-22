@@ -1,15 +1,16 @@
 name: Build SideStore Heartbeat (iOS 16 fix)
 
-# Runner macos-15 (xcode-27 & macos-26 antre gagal dapat mesin).
-# Image macos-15 punya Xcode 26.3 terpasang (default-nya 16.4, jadi
-# dipilih eksplisit di bawah). Base = commit induk persis sebelum
-# "Update SDK to 27.2 and runner to xcode-27" (cd260851); submodule
-# minimuxer-nya sama persis dengan nightly 0.7.0-20261027, jadi patch
-# heartbeat yang sama ter-apply apa adanya. Hack non-Mac fork itu
-# (kxbuild, buang widget/model, dll) TIDAK dipakai. Kedua commit
-# di-pin; patch diverifikasi hash-nya sebelum di-apply.
-# Catatan: macos-15 & macos-26 sama-sama pool arm64 yang lagi langka,
-# jadi ini nambah peluang, bukan jaminan langsung dapat mesin.
+# Runner macos-15-intel (xcode-27, macos-26 & macos-15 arm64 tiga kali
+# antre gagal dapat mesin). Pool Intel beda dari arm64, peluang dapat
+# mesin lebih besar; build iOS-nya tetap target arm64 (cross-compile,
+# normal di Xcode). Image Intel macOS 15 punya Xcode yang sama dengan
+# arm64: 26.3 terpasang, default 16.4, jadi dipilih eksplisit di bawah.
+# Base = commit induk persis sebelum "Update SDK to 27.2 and runner to
+# xcode-27" (cd260851); submodule minimuxer-nya sama persis dengan
+# nightly 0.7.0-20261027, jadi patch heartbeat yang sama ter-apply apa
+# adanya. Hack non-Mac fork itu (kxbuild, buang widget/model, dll)
+# TIDAK dipakai. Kedua commit di-pin; patch diverifikasi hash-nya
+# sebelum di-apply.
 
 on:
   workflow_dispatch:
@@ -36,8 +37,8 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - name: Checkout repo ini (buat Release + build-log)
         uses: actions/checkout@v4
@@ -74,7 +75,7 @@ jobs:
           grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
           echo "Patch heartbeat ter-apply."
 
-      - name: Pilih Xcode 26.3 (terbaru di image macos-15)
+      - name: Pilih Xcode 26.3 (terbaru di image macos-15-intel)
         run: |
           set -euo pipefail
           if [ -d /Applications/Xcode_26.3.app ]; then
@@ -98,8 +99,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/org.swift.swiftpm
-          key: spm-sidestore-${{ env.UPSTREAM_SHA }}
-          restore-keys: spm-sidestore-
+          key: spm-sidestore-intel-${{ env.UPSTREAM_SHA }}
+          restore-keys: spm-sidestore-intel-
 
       - name: Build + fakesign + IPA (cara resmi)
         run: |
@@ -167,7 +168,7 @@ jobs:
           cat > release-notes.md <<EOF
           SideStore 0.7.0-heartbeat: build resmi commit \`$UPSTREAM_SHA\`
           (induk nightly 0.7.0-20261027, sebelum SDK 27.2; di-build di
-          runner macos-15 + Xcode 26.3) + patch lockdown heartbeat iOS 16
+          runner macos-15-intel + Xcode 26.3) + patch lockdown heartbeat iOS 16
           dari iosxqpa/SideStore commit \`$FORK_SHA\`
           (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
 
