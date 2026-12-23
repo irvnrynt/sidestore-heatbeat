@@ -1,5 +1,19 @@
-name: Build SideStore Heartbeat v2 (iOS 16 + login 503 fix)
+name: Build SideStore Heartbeat v2 (iOS 16 + login 503 fix, race runner)
 
+# v4 (23 Des 2026 sore): macos-15-intel dua kali berturut-turut gagal
+# dapat mesin (run #6 + re-run, masing-masing antre 15 menit lalu
+# "job was not acquired by Runner"), padahal siang harinya pool yang
+# sama berhasil. macos-14 sudah pensiun 2 Nov 2026, jadi bukan opsi.
+# v4 membalap DUA pool sekaligus (matrix): macos-26-intel (Intel,
+# pool beda dari macos-15-intel) dan macos-26 (arm64 M1, pool yang
+# dipakai macos-latest). Keduanya punya Xcode 26.3 persis seperti
+# build yang berhasil, jadi toolchain tidak berubah. Siapa dapat
+# mesin duluan dan selesai, dia yang publish Release heartbeat-v2;
+# yang belakangan menimpa file yang sama persis (source + patch
+# identik), jadi tidak ada konflik isi. Di arm64 brew ldid pakai
+# bottle (cepat, tanpa drama python); fix brew Intel tetap dipertahankan
+# dan tidak berbahaya di arm64.
+#
 # v3 (23 Des 2026): heartbeat v1 sudah terinstall tapi login Apple ID
 # gagal HTTP 503. Penyebab: sejak 20 Nov 2026 server login Apple
 # menolak X-MMe-Client-Info yang OS-nya ditulis "<macOS;...>" dan
@@ -51,7 +65,11 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - name: Checkout repo ini (buat Release + build-log)
@@ -126,7 +144,7 @@ jobs:
           print("Patch login 503 ter-apply.")
           PY
 
-      - name: Pilih Xcode 26.3 (terbaru di image macos-15-intel)
+      - name: Pilih Xcode 26.3 (ada di macos-26-intel & macos-26)
         run: |
           set -euo pipefail
           if [ -d /Applications/Xcode_26.3.app ]; then
@@ -175,8 +193,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/org.swift.swiftpm
-          key: spm-sidestore-intel-${{ env.UPSTREAM_SHA }}
-          restore-keys: spm-sidestore-intel-
+          key: spm-sidestore-${{ matrix.runner }}-${{ env.UPSTREAM_SHA }}
+          restore-keys: spm-sidestore-${{ matrix.runner }}-
 
       - name: Build + fakesign + IPA (cara resmi)
         run: |
@@ -242,7 +260,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SideStore-heartbeat-v2-ipa
+          name: SideStore-heartbeat-v2-ipa-${{ matrix.runner }}
           path: SideStore-heartbeat-v2.ipa
 
       - name: Publish IPA ke Release
@@ -252,7 +270,7 @@ jobs:
           cat > release-notes.md <<EOF
           SideStore 0.7.0-heartbeat2: build resmi commit \`$UPSTREAM_SHA\`
           (induk nightly 0.7.0-20261027, sebelum SDK 27.2; di-build di
-          runner macos-15-intel + Xcode 26.3) + patch lockdown heartbeat iOS 16
+          runner ${{ matrix.runner }} + Xcode 26.3) + patch lockdown heartbeat iOS 16
           dari iosxqpa/SideStore commit \`$FORK_SHA\`
           (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
 
