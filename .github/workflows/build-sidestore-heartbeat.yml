@@ -1,5 +1,16 @@
-name: Build SideStore Heartbeat (iOS 16 fix)
+name: Build SideStore Heartbeat v2 (iOS 16 + login 503 fix)
 
+# v3 (23 Des 2026): heartbeat v1 sudah terinstall tapi login Apple ID
+# gagal HTTP 503. Penyebab: sejak 20 Nov 2026 server login Apple
+# menolak X-MMe-Client-Info yang OS-nya ditulis "<macOS;...>" dan
+# membalas 503 sebelum password dibaca; tulisan yang diterima
+# "<Mac OS X;...>". Fix dibake ke build: AnisetteConfigManager
+# loadConfig() (choke point semua sumber clientInfo: default
+# SideSign/AnisetteKit, custom tersimpan, import server) mengganti
+# "<macOS;" -> "<Mac OS X;" saat runtime, plus literal "<macOS;" di
+# source submodule diganti. Jadi Ryan tidak perlu utak-atik setting
+# anisette manual. Release BARU heartbeat-v2 (yang lama tetap ada).
+#
 # v2 (23 Des 2026): fix brew link python@3.15 di runner Intel +
 # xcbeautify dibuang (tidak dipakai Makefile) + log brew ikut
 # dipublish ke branch build-log kalau gagal.
@@ -78,6 +89,43 @@ jobs:
           grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
           echo "Patch heartbeat ter-apply."
 
+      - name: Patch login 503 (macOS -> Mac OS X di client-info)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, sys
+          root = pathlib.Path("src")
+          # 1) Runtime sanitize di choke point loadConfig():
+          #    semua clientInfo (default/custom/server) lewat sini.
+          f = root / "SideStore/Core/Anisette/AnisetteConfigManager.swift"
+          s = f.read_text()
+          anchor = "clientInfo: resolvedClientInfo,"
+          fixed = 'clientInfo: resolvedClientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;"),'
+          if s.count(anchor) != 1:
+              sys.exit(f"Anchor loadConfig tidak ketemu persis 1x ({s.count(anchor)}), berhenti.")
+          f.write_text(s.replace(anchor, fixed))
+          print("Sanitize loadConfig terpasang:", f)
+          # 2) Literal "<macOS;" di source (termasuk submodule SideSign)
+          #    diganti sekalian, biar default-nya sendiri sudah benar.
+          changed = []
+          for p in root.rglob("*"):
+              if p.suffix not in {".swift", ".m", ".mm", ".h", ".plist", ".json", ".xcconfig"}:
+                  continue
+              if ".git" in p.parts or p == f:
+                  continue
+              try:
+                  t = p.read_text()
+              except (UnicodeDecodeError, OSError):
+                  continue
+              if "<macOS;" in t:
+                  p.write_text(t.replace("<macOS;", "<Mac OS X;"))
+                  changed.append(str(p))
+          print("Literal diganti di:", changed or "(tidak ada, runtime sanitize yang bekerja)")
+          # 3) Verifikasi sanitize ada di source
+          assert "<Mac OS X;" in f.read_text()
+          print("Patch login 503 ter-apply.")
+          PY
+
       - name: Pilih Xcode 26.3 (terbaru di image macos-15-intel)
         run: |
           set -euo pipefail
@@ -135,7 +183,7 @@ jobs:
           set -o pipefail
           cd src
           NSUnbufferedIO=YES make -B build fakesign ipa \
-            MARKETING_VERSION=0.7.0-heartbeat \
+            MARKETING_VERSION=0.7.0-heartbeat2 \
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           ls -lh SideStore.ipa
 
@@ -170,10 +218,10 @@ jobs:
       - name: Verifikasi IPA (bundle ID + heartbeat ada di binary)
         run: |
           set -euo pipefail
-          cp src/SideStore.ipa SideStore-heartbeat.ipa
+          cp src/SideStore.ipa SideStore-heartbeat-v2.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          z = zipfile.ZipFile("SideStore-heartbeat.ipa")
+          z = zipfile.ZipFile("SideStore-heartbeat-v2.ipa")
           names = z.namelist()
           info = plistlib.loads(z.read("Payload/SideStore.app/Info.plist"))
           print("Bundle ID :", info.get("CFBundleIdentifier"))
@@ -184,26 +232,34 @@ jobs:
           PY
           strings src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore \
             | grep -F "lockdown heartbeat established"
-          ls -lh SideStore-heartbeat.ipa
-          shasum -a 256 SideStore-heartbeat.ipa
+          # Fix login 503: sanitize "<macOS;" -> "<Mac OS X;" harus ada
+          # di binary. (Literal "<macOS;" tetap ada sebagai string
+          # pencarian sanitize, jadi bukan tanda gagal.)
+          strings src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore \
+            | grep -F "<Mac OS X;"
+          ls -lh SideStore-heartbeat-v2.ipa
+          shasum -a 256 SideStore-heartbeat-v2.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SideStore-heartbeat-ipa
-          path: SideStore-heartbeat.ipa
+          name: SideStore-heartbeat-v2-ipa
+          path: SideStore-heartbeat-v2.ipa
 
       - name: Publish IPA ke Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > release-notes.md <<EOF
-          SideStore 0.7.0-heartbeat: build resmi commit \`$UPSTREAM_SHA\`
+          SideStore 0.7.0-heartbeat2: build resmi commit \`$UPSTREAM_SHA\`
           (induk nightly 0.7.0-20261027, sebelum SDK 27.2; di-build di
           runner macos-15-intel + Xcode 26.3) + patch lockdown heartbeat iOS 16
           dari iosxqpa/SideStore commit \`$FORK_SHA\`
           (\`$PATCH_FILE\`, blob \`$PATCH_BLOB_SHA\`).
 
-          Install: iLoader -> Import IPA -> SideStore-heartbeat.ipa
+          v2 = heartbeat iOS 16 + fix login Apple 503 (client-info
+          "<macOS;" diganti "<Mac OS X;" otomatis di dalam app).
+
+          Install: iLoader -> Import IPA -> SideStore-heartbeat-v2.ipa
           (menimpa SideStore lama, data tetap). Backend tetap \`idevice\`.
           JANGAN update SideStore dari dalam app (balik ke build resmi
           tanpa heartbeat). Clash Mi Loopback nyala + Use Local VPN ON
@@ -211,7 +267,7 @@ jobs:
 
           Lisensi AGPL-3.0; source = kedua commit di atas + workflow ini.
           EOF
-          gh release create heartbeat-latest SideStore-heartbeat.ipa \
-            --title "SideStore Heartbeat (iOS 16 fix)" \
+          gh release create heartbeat-v2 SideStore-heartbeat-v2.ipa \
+            --title "SideStore Heartbeat v2 (iOS 16 + login 503 fix)" \
             --notes-file release-notes.md \
-            || gh release upload heartbeat-latest SideStore-heartbeat.ipa --clobber
+            || gh release upload heartbeat-v2 SideStore-heartbeat-v2.ipa --clobber
