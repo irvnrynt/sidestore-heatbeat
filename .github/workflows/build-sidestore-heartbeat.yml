@@ -1,5 +1,8 @@
 name: Build SideStore Heartbeat (iOS 16 fix)
 
+# v2 (23 Des 2026): fix brew link python@3.15 di runner Intel +
+# xcbeautify dibuang (tidak dipakai Makefile) + log brew ikut
+# dipublish ke branch build-log kalau gagal.
 # Runner macos-15-intel (xcode-27, macos-26 & macos-15 arm64 tiga kali
 # antre gagal dapat mesin). Pool Intel beda dari arm64, peluang dapat
 # mesin lebih besar; build iOS-nya tetap target arm64 (cross-compile,
@@ -87,13 +90,38 @@ jobs:
           sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
 
-      - name: Install ldid + xcbeautify kalau belum ada
+      # xcbeautify TIDAK dipakai Makefile (build/fakesign/ipa cuma
+      # butuh ldid), jadi tidak diinstall. Di runner Intel, Homebrew
+      # tidak punya bottle lagi: ldid -> libplist -> meson ->
+      # python@3.15 dibangun dari source, lalu `brew link` python
+      # nabrak symlink Python bawaan image runner di /usr/local/bin
+      # (idle3.15, python3.15, dll) dan step gagal (run 23 Des 2026).
+      # Fix: buang symlink python.org bawaan runner itu dulu, dan
+      # kalau link masih gagal, paksa link --overwrite lalu ulangi.
+      - name: Install ldid (tanpa xcbeautify, anti brew-link python)
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          command -v ldid >/dev/null || brew install ldid
-          command -v xcbeautify >/dev/null || brew install xcbeautify
+          set -o pipefail
+          {
+            if command -v ldid >/dev/null; then
+              echo "ldid sudah ada: $(command -v ldid)"
+            else
+              echo "Buang symlink Python bawaan runner yang nabrak brew link:"
+              ls -la /usr/local/bin/*3.15* 2>/dev/null || true
+              sudo rm -f /usr/local/bin/idle3.15 /usr/local/bin/python3.15 \
+                /usr/local/bin/python3.15-config /usr/local/bin/pip3.15 \
+                /usr/local/bin/pydoc3.15 /usr/local/bin/2to3-3.15
+              if ! brew install ldid; then
+                echo "brew install gagal, paksa link python lalu ulangi..."
+                brew link --overwrite python@3.15 || true
+                brew install ldid
+              fi
+            fi
+            command -v ldid
+            ldid 2>&1 | head -3 || true
+          } 2>&1 | tee "$GITHUB_WORKSPACE/brew.log"
 
       - name: Cache Swift Packages
         uses: actions/cache@v4
@@ -123,10 +151,13 @@ jobs:
             echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo
             echo '## Baris error'
-            grep -E "error:" build.log 2>/dev/null | head -100 || true
+            grep -E "error:|Error:" build.log brew.log 2>/dev/null | head -100 || true
             echo
-            echo '## 200 baris terakhir log'
+            echo '## 200 baris terakhir log build'
             tail -200 build.log 2>/dev/null || true
+            echo
+            echo '## 200 baris terakhir log brew'
+            tail -200 brew.log 2>/dev/null || true
           } > BUILD-ERRORS.md
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
