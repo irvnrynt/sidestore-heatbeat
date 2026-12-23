@@ -1,5 +1,17 @@
-name: Build SideStore Heartbeat v2 (iOS 16 + login 503 fix, race runner)
+name: Build SideStore Heartbeat v2 (iOS 16 + login 503 fix, race 3 runner)
 
+# v5 (23 Des 2026 sore): run #7 race v4 gagal dua-duanya.
+# macos-26 arm64 tidak dapat mesin (15m). macos-26-intel DAPAT mesin
+# tapi job exit code 1 setelah 32m, dan branch build-log TIDAK
+# ter-update (masih log lama) karena step publish-error-log di v4
+# ditaruh SEBELUM verifikasi + publish Release: kegagalan sesudah
+# step build tidak tercatat sama sekali. v5: (1) race TIGA pool,
+# macos-15-intel (terbukti berhasil run #5) + macos-26-intel +
+# macos-26; (2) publish error log dipindah ke PALING AKHIR,
+# branch per-runner build-log-<runner>, semua log step di-tee;
+# (3) verifikasi strings pakai grep -a langsung ke binary +
+# konteks; (4) publish Release retry 3x.
+#
 # v4 (23 Des 2026 sore): macos-15-intel dua kali berturut-turut gagal
 # dapat mesin (run #6 + re-run, masing-masing antre 15 menit lalu
 # "job was not acquired by Runner"), padahal siang harinya pool yang
@@ -68,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26-intel, macos-26]
+        runner: [macos-15-intel, macos-26-intel, macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -205,36 +217,10 @@ jobs:
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           ls -lh SideStore.ipa
 
-      # Kalau build gagal: tulis baris error ke branch build-log
-      # supaya Lotus bisa baca sendiri lewat konektor GitHub.
-      - name: Publish error log ke branch build-log
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "# Build gagal: ${{ github.sha }}"
-            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo
-            echo '## Baris error'
-            grep -E "error:|Error:" build.log brew.log 2>/dev/null | head -100 || true
-            echo
-            echo '## 200 baris terakhir log build'
-            tail -200 build.log 2>/dev/null || true
-            echo
-            echo '## 200 baris terakhir log brew'
-            tail -200 brew.log 2>/dev/null || true
-          } > BUILD-ERRORS.md
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan build-log-tmp
-          git rm -rf --cached . >/dev/null 2>&1 || true
-          git add BUILD-ERRORS.md
-          git commit -m "Build errors ${{ github.sha }}"
-          git push -f origin HEAD:build-log
-
       - name: Verifikasi IPA (bundle ID + heartbeat ada di binary)
         run: |
+          set -o pipefail
+          {
           set -euo pipefail
           cp src/SideStore.ipa SideStore-heartbeat-v2.ipa
           python3 - <<'PY'
@@ -248,15 +234,18 @@ jobs:
           assert any("PlugIns/" in n and n.endswith(".appex/Info.plist") for n in names), "widget hilang"
           print("Widget    : ada")
           PY
-          strings src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore \
-            | grep -F "lockdown heartbeat established"
+          grep -a -F "lockdown heartbeat established" \
+            src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore >/dev/null \
+            && echo "Heartbeat string: ada" 
           # Fix login 503: sanitize "<macOS;" -> "<Mac OS X;" harus ada
           # di binary. (Literal "<macOS;" tetap ada sebagai string
           # pencarian sanitize, jadi bukan tanda gagal.)
-          strings src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore \
-            | grep -F "<Mac OS X;"
+          grep -a -F "<Mac OS X;" \
+            src/SideStore.xcarchive/Products/Applications/SideStore.app/SideStore >/dev/null \
+            && echo "Mac OS X string: ada" 
           ls -lh SideStore-heartbeat-v2.ipa
           shasum -a 256 SideStore-heartbeat-v2.ipa
+          } 2>&1 | tee "$GITHUB_WORKSPACE/verify.log"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -285,7 +274,45 @@ jobs:
 
           Lisensi AGPL-3.0; source = kedua commit di atas + workflow ini.
           EOF
-          gh release create heartbeat-v2 SideStore-heartbeat-v2.ipa \
-            --title "SideStore Heartbeat v2 (iOS 16 + login 503 fix)" \
-            --notes-file release-notes.md \
-            || gh release upload heartbeat-v2 SideStore-heartbeat-v2.ipa --clobber
+          for i in 1 2 3; do
+            if gh release view heartbeat-v2 >/dev/null 2>&1; then
+              gh release upload heartbeat-v2 SideStore-heartbeat-v2.ipa --clobber && break
+            else
+              gh release create heartbeat-v2 SideStore-heartbeat-v2.ipa \
+                --title "SideStore Heartbeat v2 (iOS 16 + login 503 fix)" \
+                --notes-file release-notes.md && break
+            fi
+            echo "Publish gagal, coba lagi ($i/3)..."
+            sleep 10
+          done
+          gh release view heartbeat-v2
+
+      # Publish error log PALING AKHIR (v5): kegagalan di step mana
+      # pun tercatat. Branch per-runner biar job race tidak saling
+      # menimpa. set +e: step ini tidak boleh menutupi error asli.
+      - name: Publish error log ke branch build-log-<runner>
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          {
+            echo "# Build gagal: ${{ github.sha }} runner=${{ matrix.runner }}"
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo '## Baris error'
+            grep -E "error:|Error:|BUILD FAILED|exit code" build.log brew.log verify.log 2>/dev/null | head -100
+            for f in brew.log build.log verify.log; do
+              echo
+              echo "## 200 baris terakhir $f"
+              tail -200 "$f" 2>/dev/null || echo "(tidak ada $f)"
+            done
+          } > BUILD-ERRORS.md
+          cat BUILD-ERRORS.md >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan build-log-tmp
+          git rm -rf --cached . >/dev/null 2>&1
+          git add BUILD-ERRORS.md
+          git commit -m "Build errors ${{ github.sha }} ${{ matrix.runner }}"
+          git push -f origin HEAD:build-log-${{ matrix.runner }}
